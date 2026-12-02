@@ -3,6 +3,7 @@ import pandas as pd
 import requests
 import json
 import os
+import re
 import base64
 import time
 import yfinance as yf
@@ -41,6 +42,33 @@ st.markdown("""
 """, unsafe_allow_html=True)
 
 # --- 3. 核心逻辑 ---
+
+def get_ordered_columns(entity_label):
+    return [
+        "Date", "Invoice No", entity_label,
+        "Total", "VAT", "Subtotal",
+        "Currency", "Validation", "File Name", "Total (USD)", "Exchange Rate"
+    ]
+
+def extract_file_num(filename):
+    # 提取文件名括号中的数字，例如 "DRAKEN 20261130&20261231 (10).PDF" -> 10
+    match = re.search(r'\((\d+)\)', str(filename))
+    if match:
+        return int(match.group(1))
+    return float('inf')
+
+def sort_and_reorder_df(df, mode):
+    entity_label = "Vendor" if mode == "input" else "Client"
+    ordered_cols = get_ordered_columns(entity_label)
+    for col in ordered_cols:
+        if col not in df.columns:
+            df[col] = ""
+    df = df[ordered_cols].copy()
+    if "File Name" in df.columns:
+        df["_sort_num"] = df["File Name"].apply(extract_file_num)
+        df = df.sort_values(by=["_sort_num", "File Name"], ascending=[True, True], kind="mergesort")
+        df = df.drop(columns=["_sort_num"]).reset_index(drop=True)
+    return df
 
 def get_available_model():
     url = f"https://generativelanguage.googleapis.com/v1beta/models?key={API_KEY}"
@@ -149,6 +177,8 @@ def process_and_save(files, mode, allow_duplicates):
     entity_label = "Vendor" if mode == "input" else "Client"
     key_name = "vendor" if mode == "input" else "client"
     
+    # 先按文件名括号内数字排序后再处理
+    sorted_files = sorted(files, key=lambda f: extract_file_num(getattr(f, 'name', '')))
     active_model = get_available_model()
     
     existing_signatures = load_existing_signatures(csv_file)
@@ -159,7 +189,7 @@ def process_and_save(files, mode, allow_duplicates):
     skipped_files = []
     failed_files = [] 
     
-    for i, file in enumerate(files):
+    for i, file in enumerate(sorted_files):
         fname = getattr(file, 'name', f"Photo_{datetime.now().strftime('%H%M%S')}.jpg")
         
         try:
@@ -198,12 +228,12 @@ def process_and_save(files, mode, allow_duplicates):
                     "Date": res.get("date"), 
                     "Invoice No": raw_inv_no,       
                     entity_label: raw_entity_name,  
-                    "Currency": currency,           
-                    "Subtotal": raw_subtotal, 
-                    "VAT": raw_vat, 
                     "Total": raw_total,
-                    "Total (USD)": "", "Exchange Rate": 1.0, 
-                    "Validation": "", "File Name": fname
+                    "VAT": raw_vat, 
+                    "Subtotal": raw_subtotal, 
+                    "Currency": currency,           
+                    "Validation": "", "File Name": fname,
+                    "Total (USD)": "", "Exchange Rate": 1.0
                 }
                 
                 if (is_duplicate_history or is_duplicate_batch) and allow_duplicates:
@@ -218,17 +248,17 @@ def process_and_save(files, mode, allow_duplicates):
                         row["Exchange Rate"] = round(rate, 4)
                     
                     converted_val = round(raw_subtotal * (rate if isinstance(rate, float) else 0), 2)
-                    row["Subtotal"] = converted_val
-                    row["VAT"] = 0.0
                     row["Total"] = converted_val
+                    row["VAT"] = 0.0
+                    row["Subtotal"] = converted_val
                     row["Total (USD)"] = raw_subtotal
                     
                     if "DUPLICATE" not in row["Validation"]:
                         row["Validation"] = "✅ USD Auto"
                 else:
-                    row["Subtotal"] = raw_subtotal
-                    row["VAT"] = raw_vat
                     row["Total"] = raw_total
+                    row["VAT"] = raw_vat
+                    row["Subtotal"] = raw_subtotal
                     row["Total (USD)"] = ""
                     row["Exchange Rate"] = 1.0
                     
@@ -247,7 +277,7 @@ def process_and_save(files, mode, allow_duplicates):
         except Exception as e:
             failed_files.append(f"{fname} (未知错误: {str(e)})")
 
-        progress_bar.progress((i + 1) / len(files))
+        progress_bar.progress((i + 1) / len(sorted_files))
 
     if skipped_files:
         st.toast(f"🚫 已跳过 {len(skipped_files)} 个重复文件", icon="🔕")
@@ -259,28 +289,32 @@ def process_and_save(files, mode, allow_duplicates):
 
     if results:
         st.toast(f"✅ 成功录入 {len(results)} 张新发票", icon="🎉")
-        df = pd.DataFrame(results)
-        core_cols = ["Date", "Invoice No", entity_label, "Subtotal", "VAT", "Total", "Currency"]
-        extra_cols = ["Validation", "File Name", "Total (USD)", "Exchange Rate"]
-        df = df[core_cols + extra_cols]
+        new_df = pd.DataFrame(results)
         if os.path.exists(csv_file):
-            df.to_csv(csv_file, mode='a', header=False, index=False, encoding='utf-8-sig')
+            old_df = pd.read_csv(csv_file)
+            combined_df = pd.concat([old_df, new_df], ignore_index=True)
         else:
-            df.to_csv(csv_file, mode='w', header=True, index=False, encoding='utf-8-sig')
+            combined_df = new_df
+        
+        # 统一调整列顺序为 Total -> VAT -> Subtotal，并按文件名括号数字从 1 往下排序
+        final_df = sort_and_reorder_df(combined_df, mode)
+        final_df.to_csv(csv_file, mode='w', header=True, index=False, encoding='utf-8-sig')
         time.sleep(1)
         st.rerun()
 
 def show_interactive_table(mode):
     csv_file = FILE_INPUT if mode == "input" else FILE_OUTPUT
     if os.path.exists(csv_file):
-        df = pd.read_csv(csv_file)
+        raw_df = pd.read_csv(csv_file)
+        df = sort_and_reorder_df(raw_df, mode)
         edited_df = st.data_editor(
             df, key=f"editor_{mode}", num_rows="dynamic", use_container_width=True, hide_index=True,
             column_config={"Validation": st.column_config.TextColumn("Status")}
         )
         if not df.equals(edited_df):
             if st.button(f"💾 Save Changes", key=f"save_{mode}"):
-                edited_df.to_csv(csv_file, index=False, encoding='utf-8-sig')
+                saved_df = sort_and_reorder_df(edited_df, mode)
+                saved_df.to_csv(csv_file, index=False, encoding='utf-8-sig')
                 st.success("Saved!")
                 time.sleep(1)
                 st.rerun()
@@ -314,7 +348,7 @@ with st.sidebar:
     st.divider()
     st.metric("Net Profit", f"R {net_profit:,.2f}", delta_color="normal" if net_profit >= 0 else "inverse")
     st.markdown("---")
-    st.caption("System: OONCE v24.1 (Secure Mode)")
+    st.caption("System: OONCE v24.2 (Sorted Mode)")
 
 st.markdown("""
 <div class="brand-header">
