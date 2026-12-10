@@ -11,7 +11,6 @@ import streamlit as st
 
 
 def clean_fnb_amount(raw_str: str) -> Tuple[float, bool]:
-    """解析 FNB 特殊金额格式（支持 40.102.80 双小数点千分位，以及 42,500.00Cr）。"""
     if not raw_str:
         return 0.0, False
     text = str(raw_str).strip()
@@ -23,10 +22,9 @@ def clean_fnb_amount(raw_str: str) -> Tuple[float, bool]:
 
 
 def parse_fnb_pdf(pdf_file) -> pd.DataFrame:
-    """完整解析 FNB Platinum Business Account PDF 对账单，保留所有原始交易行。"""
     records = []
-    date_pattern = re.compile(r"^(\d{1,2}\s+[A-Za-z]{3}|[A-Za-z]{3}\s+\d{1,2})\$")
-    amt_token_pattern = re.compile(r"^[0-9][0-9,.]*\.[0-9]{2}(?:Cr|Dr)?\$", re.IGNORECASE)
+    date_pattern = re.compile(r"^([0-9]{1,2}[ ]+[A-Za-z]{3}|[A-Za-z]{3}[ ]+[0-9]{1,2})\$")
+    amt_token_pattern = re.compile(r"^[0-9][0-9,.]*[.][0-9]{2}(?:Cr|Dr)?\$", re.IGNORECASE)
 
     with pdfplumber.open(pdf_file) as pdf:
         for page_num, page in enumerate(pdf.pages, start=1):
@@ -132,7 +130,6 @@ def parse_fnb_pdf(pdf_file) -> pd.DataFrame:
 
 
 def normalize_inv_token(token: str) -> str:
-    """标准化发票号用于匹配"""
     if not token:
         return ""
     t = str(token).strip().upper()
@@ -141,7 +138,6 @@ def normalize_inv_token(token: str) -> str:
 
 
 def extract_invoice_candidates(desc: str, known_inv_set: set) -> Tuple[List[str], str]:
-    """从 FNB Description 中智能提取发票号列表，并判断付款类型。"""
     if not desc:
         return [], "NORMAL"
 
@@ -152,10 +148,10 @@ def extract_invoice_candidates(desc: str, known_inv_set: set) -> Tuple[List[str]
     elif "BALANCE" in upper_desc or "FINAL" in upper_desc:
         pay_type = "BALANCE"
 
-    cleaned = re.sub(r"REFER\s+TO\s+SUMMARY\d+\s+LINE\s*[0-9+-]+", " ", upper_desc)
-    cleaned = re.sub(r"\bLINE\s*[0-9+\-]+(?:\s*(?:UPFRONT|BALANCE))?", " ", cleaned)
+    cleaned = re.sub(r"REFER[ ]+TO[ ]+SUMMARY[0-9]+[ ]+LINE[ ]*[0-9+-]+", " ", upper_desc)
+    cleaned = re.sub(r"LINE[ ]*[0-9+-]+(?:[ ]*(?:UPFRONT|BALANCE))?", " ", cleaned)
 
-    plus_groups = re.findall(r"[A-Z0-9_-]+(?:\s*\+\s*[A-Z0-9_-]+)+", cleaned)
+    plus_groups = re.findall(r"[A-Z0-9_-]+(?:[ ]*[+][ ]*[A-Z0-9_-]+)+", cleaned)
     extracted = []
     for grp in plus_groups:
         parts = [normalize_inv_token(p) for p in grp.split("+")]
@@ -191,7 +187,6 @@ def extract_invoice_candidates(desc: str, known_inv_set: set) -> Tuple[List[str]
 
 
 def is_bank_charge_or_non_supplier(desc: str) -> bool:
-    """判断是否为银行手续费（留空由用户自行处理）"""
     u = desc.upper()
     charge_keywords = [
         "BANKING CHARGES",
@@ -208,7 +203,6 @@ def is_bank_charge_or_non_supplier(desc: str) -> bool:
 
 
 def format_line_label(line_nos: List[str]) -> str:
-    """将行号列表格式化为 LINE 19-28 或 LINE 75+102+103"""
     if not line_nos:
         return ""
     if len(line_nos) == 1:
@@ -223,7 +217,6 @@ def format_line_label(line_nos: List[str]) -> str:
 
 
 def load_invoice_sheets(uploaded_excels) -> pd.DataFrame:
-    """读取一个或多个月份的《供货商发票汇总表》"""
     all_dfs = []
     for f in uploaded_excels:
         df = pd.read_excel(f)
@@ -237,7 +230,7 @@ def load_invoice_sheets(uploaded_excels) -> pd.DataFrame:
         col_inv = cols[2]
         col_gross = cols[4]
 
-        m = re.search(r"(20\d{2}[-_]?\d{2})", f.name)
+        m = re.search(r"(20[0-9]{2}[-_]?[0-9]{2})", f.name)
         period_tag = m.group(1).replace("-", "").replace("_", "") if m else f.name.rsplit(".", 1)[0]
 
         df["_源文件"] = f.name
@@ -245,147 +238,4 @@ def load_invoice_sheets(uploaded_excels) -> pd.DataFrame:
         df["_原始行序号"] = df[col_line].apply(
             lambda x: str(int(x)) if pd.notna(x) and str(x).replace(".0", "").isdigit() else str(x).strip()
         )
-        df["_标准发票号"] = df[col_inv].apply(normalize_inv_token)
-        df["_含税金额数值"] = pd.to_numeric(df[col_gross], errors="coerce").fillna(0.0).round(2)
-        df["_已付累计"] = 0.0
-        df["_关联银行流水"] = ""
-        df["_匹配状态"] = "未付款"
-
-        df = df[df["_标准发票号"] != ""].copy()
-        all_dfs.append(df)
-
-    if not all_dfs:
-        return pd.DataFrame()
-    master_df = pd.concat(all_dfs, ignore_index=True)
-    master_df["_全局ID"] = master_df.index
-    return master_df
-
-
-def reconcile_transactions(
-    bank_df: pd.DataFrame,
-    inv_df: pd.DataFrame,
-    current_period_tag: str,
-    tolerance: float = 0.05,
-) -> Tuple[pd.DataFrame, pd.DataFrame]:
-    """核心双向核销引擎"""
-    bank_res = bank_df.copy()
-    inv_res = inv_df.copy()
-
-    known_inv_set = set(inv_res["_标准发票号"].unique())
-
-    annotations = []
-    extracted_invs_col = []
-    match_status_col = []
-
-    for _, row in bank_res.iterrows():
-        direction = row["收支方向"]
-        debit_amt = float(row["支出金额(Debit)"])
-        desc = str(row["Description_原始描述"])
-
-        if direction == "Cr(收入)" or debit_amt <= 0 or is_bank_charge_or_non_supplier(desc):
-            annotations.append("")
-            extracted_invs_col.append("")
-            match_status_col.append("自行处理(收入/手续费)")
-            continue
-
-        cand_invs, pay_type = extract_invoice_candidates(desc, known_inv_set)
-        extracted_invs_col.append(", ".join(cand_invs))
-
-        if not cand_invs:
-            annotations.append("INVOICE TO FOLLOW")
-            match_status_col.append("INVOICE TO FOLLOW")
-            continue
-
-        matched_rows = inv_res[inv_res["_标准发票号"].isin(cand_invs)]
-
-        if matched_rows.empty:
-            annotations.append("INVOICE TO FOLLOW")
-            match_status_col.append("INVOICE TO FOLLOW")
-            continue
-
-        total_gross = round(matched_rows["_含税金额数值"].sum(), 2)
-        total_paid_before = round(matched_rows["_已付累计"].sum(), 2)
-
-        periods = matched_rows["_所属期"].unique().tolist()
-        line_nos = matched_rows["_原始行序号"].tolist()
-        base_line_str = format_line_label(line_nos)
-
-        if len(periods) == 1 and current_period_tag and periods[0] != current_period_tag:
-            prefix_ref = f"REFER TO SUMMARY{periods[0]} {base_line_str}"
-        else:
-            prefix_ref = base_line_str
-
-        if total_paid_before == 0 and abs(debit_amt - total_gross) <= tolerance:
-            for m_idx in matched_rows.index:
-                inv_res.at[m_idx, "_已付累计"] = inv_res.at[m_idx, "_含税金额数值"]
-                inv_res.at[m_idx, "_匹配状态"] = "全额匹配"
-                prev_note = inv_res.at[m_idx, "_关联银行流水"]
-                new_note = f"{row['日期']} 付 {debit_amt:,.2f} (全额结清)"
-                inv_res.at[m_idx, "_关联银行流水"] = f"{prev_note}; {new_note}".strip("; ")
-
-            annotations.append(prefix_ref)
-            match_status_col.append("精准全额匹配")
-        else:
-            amt_to_allocate = debit_amt
-            for m_idx in matched_rows.index:
-                row_gross = inv_res.at[m_idx, "_含税金额数值"]
-                row_paid = inv_res.at[m_idx, "_已付累计"]
-                row_need = round(row_gross - row_paid, 2)
-
-                if row_need > 0 and amt_to_allocate > 0:
-                    alloc = min(amt_to_allocate, row_need)
-                    inv_res.at[m_idx, "_已付累计"] = round(row_paid + alloc, 2)
-                    amt_to_allocate = round(amt_to_allocate - alloc, 2)
-                elif amt_to_allocate > 0 and m_idx == matched_rows.index[-1]:
-                    inv_res.at[m_idx, "_已付累计"] = round(row_paid + amt_to_allocate, 2)
-                    amt_to_allocate = 0.0
-
-                new_paid = inv_res.at[m_idx, "_已付累计"]
-                if abs(new_paid - row_gross) <= tolerance:
-                    inv_res.at[m_idx, "_匹配状态"] = "分批已结清"
-                elif new_paid > row_gross + tolerance:
-                    inv_res.at[m_idx, "_匹配状态"] = "超付预警"
-                else:
-                    inv_res.at[m_idx, "_匹配状态"] = "部分付款"
-
-                prev_note = inv_res.at[m_idx, "_关联银行流水"]
-                tag_txt = pay_type if pay_type != "NORMAL" else "分批"
-                new_note = f"{row['日期']} {tag_txt} {debit_amt:,.2f} (累计已付 {new_paid:,.2f}/{row_gross:,.2f})"
-                inv_res.at[m_idx, "_关联银行流水"] = f"{prev_note}; {new_note}".strip("; ")
-
-            new_total_paid = round(inv_res.loc[matched_rows.index, "_已付累计"].sum(), 2)
-            if abs(new_total_paid - total_gross) <= tolerance:
-                suffix = "BALANCE" if pay_type in ("BALANCE", "NORMAL") else pay_type
-                annotations.append(f"{prefix_ref} {suffix} (已结清)")
-                match_status_col.append("分批已结清")
-            else:
-                suffix = "UPFRONT" if pay_type in ("UPFRONT", "NORMAL") else pay_type
-                rem = round(total_gross - new_total_paid, 2)
-                annotations.append(f"{prefix_ref} {suffix} (余 {rem:,.2f})")
-                match_status_col.append("部分付款")
-
-    bank_res["系统提取发票号"] = extracted_invs_col
-    bank_res["对账标注(LINE号/状态)"] = annotations
-    bank_res["核销状态分类"] = match_status_col
-
-    return bank_res, inv_res
-
-
-def export_styled_bank_excel(bank_df: pd.DataFrame) -> bytes:
-    """导出带状态高亮的银行对账单 Excel"""
-    wb = openpyxl.Workbook()
-    ws = wb.active
-    ws.title = "FNB银行对账单核销结果"
-
-    headers = list(bank_df.columns)
-    ws.append(headers)
-
-    header_fill = PatternFill(start_color="1F4E78", end_color="1F4E78", fill_type="solid")
-    header_font = Font(color="FFFFFF", bold=True)
-    for col_idx in range(1, len(headers) + 1):
-        cell = ws.cell(row=1, column=col_idx)
-        cell.fill = header_fill
-        cell.font = header_font
-        cell.alignment = Alignment(horizontal="center", vertical="center")
-
-    fill_exact = PatternFill(start_color="92D050", end
+        df["_标准
