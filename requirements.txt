@@ -7,3 +7,4 @@ duckduckgo-search
 matplotlib
 plotly
 pdfplumber
+pyarrow<25.0.0
