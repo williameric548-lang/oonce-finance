@@ -6,3 +6,4 @@ openpyxl
 duckduckgo-search
 matplotlib
 plotly
+pdfplumber
